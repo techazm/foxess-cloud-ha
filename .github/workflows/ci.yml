@@ -61,7 +61,7 @@ jobs:
       - name: Byte-compile
         run: python -m compileall -q custom_components
       # New or updated dependencies with a known high-severity advisory fail the PR.
-      - uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294  # v5.0.0
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v5.0.1
         if: github.event_name == 'pull_request'
         with:
           fail-on-severity: high
@@ -75,7 +75,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - uses: home-assistant/actions/hassfest@86d4564712fa02543c808e3a693dd04f9d3f8361  # master (2026-09-27)
+      - uses: home-assistant/actions/hassfest@9e9565e68f5a70d874202871f4c4064d23814235  # master (2026-09-27)
 
   hacs:
     name: HACS validation
