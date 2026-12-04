@@ -17,6 +17,9 @@ Shared rules for every techazm repo (working with Ahmed, Git, secrets, platform)
 - Releases: bump `version` in `manifest.json`, tag `vX.Y.Z` on `main`, generate release notes. HACS reads
   the GitHub releases.
 - `examples/` holds automations (e.g. Flow Power Happy Hour); keep them working when services change.
+- CI is this repo's own (`.github/workflows/`), not thin callers of techazm/support-tools: a public repo can't call
+  a private repo's workflows or actions. A recorded exception (support-tools `docs/CHECKS.md`, "Things to know when
+  switching"); keep the job ids `ci-ok` and `pr-title`, which the `protect-main` ruleset requires.
 
 ## Check before done
 
