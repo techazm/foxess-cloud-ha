@@ -168,8 +168,8 @@ views:
           - { type: tile, entity: sensor.flow_bill_usage_cost, name: Usage charge, icon: mdi:cash-minus, color: deep-orange, grid_options: { columns: 6 } }
           - { type: tile, entity: sensor.flow_bill_peak_export, name: Exported 5:30-9:30pm, icon: mdi:transmission-tower-export, color: blue, grid_options: { columns: 6 } }
           - { type: tile, entity: sensor.flow_bill_supply, name: Supply charge, icon: mdi:cash-minus, color: deep-orange, grid_options: { columns: 6 } }
-          - { type: tile, entity: sensor.flow_bill_hh_high_kwh, name: Exported at high rate, icon: mdi:cash-fast, color: blue, grid_options: { columns: 6 } }
-          - { type: tile, entity: sensor.flow_bill_hh_low_kwh, name: Exported at low rate, icon: mdi:cash, color: light-blue, grid_options: { columns: 6 } }
+          - { type: tile, entity: sensor.flow_bill_peak_export_high_rate, name: Exported at high rate, icon: mdi:cash-fast, color: blue, grid_options: { columns: 6 } }
+          - { type: tile, entity: sensor.flow_bill_peak_export_low_rate, name: Exported at low rate, icon: mdi:cash, color: light-blue, grid_options: { columns: 6 } }
           - { type: tile, entity: sensor.flow_bill_earnings, name: Export earnings, icon: mdi:cash-plus, color: blue, grid_options: { columns: 6 } }
           - { type: tile, entity: sensor.flow_bill_pea, name: PEA (30-day, provisional), icon: mdi:chart-bell-curve, color: grey, grid_options: { columns: 6 } }
           - { type: tile, entity: sensor.flow_bill_net_before_pea, name: Net before PEA, icon: mdi:scale-balance, color: indigo, grid_options: { columns: 6 } }
@@ -284,13 +284,6 @@ views:
         cards:
           - type: heading
             heading: Tonight
-          - type: tile
-            entity: input_boolean.hh_vacation_mode
-            name: Vacation mode
-            color: teal
-            tap_action: { action: toggle }
-            features:
-              - type: toggle
           - type: markdown
             content: |
               {% set soc = states('sensor.fox_ess_inverter_battery_soc') | float(0) %}
@@ -301,7 +294,8 @@ views:
               {% set exp = states('sensor.hh_export_window') | float(0) %}
               {% set fc = 'sensor.energy_production_tomorrow' %}
               {% set t = now().strftime('%H:%M') %}
-              {% if is_state('input_boolean.hh_enabled', 'off') %}**Optimiser off** - the inverter runs whatever schedule is set.
+              {% set vac = is_state('input_boolean.hh_vacation_mode', 'on') %}
+              {% if is_state('input_boolean.hh_enabled', 'off') and not vac %}**Optimiser off** - the inverter runs whatever schedule is set.
               {% elif t < '17:20' %}Arms at **17:20** with cut-off **{{ plan | int }}%**.
               {% elif t < '17:30' %}Armed: force discharge from 17:30 down to **{{ cut | int }}%**.
               {% elif t < '21:30' %}{% if exp < cap %}Discharging to **{{ cut | int }}%**, {{ (cap - exp) | round(1) }} kWh left at the high rate.{% else %}High-rate cap reached ({{ exp | round(1) }} kWh).{% endif %}
@@ -400,6 +394,7 @@ views:
           - type: entities
             entities:
               - input_boolean.hh_enabled
+              - input_boolean.hh_vacation_mode
               - input_boolean.hh_dry_run
               - type: section
                 label: Plan
@@ -440,6 +435,7 @@ views:
             hours_to_show: 48
             target:
               entity_id:
+                - input_boolean.hh_enabled
                 - input_boolean.hh_vacation_mode
                 - automation.happy_hour_arm_tonight
                 - automation.happy_hour_refresh_before_window
