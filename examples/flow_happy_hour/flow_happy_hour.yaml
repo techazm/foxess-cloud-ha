@@ -33,7 +33,8 @@ input_boolean:
   hh_dry_run:
     name: Happy Hour dry run (notify only, no inverter writes)
     icon: mdi:test-tube
-  # Away from home: sell down to hh_vacation_soc every evening, whatever the forecast
+  # Away from home: sell down to hh_vacation_soc every evening, whatever the forecast.
+  # Replaces the optimiser while on: only one of the two is on at a time (hh_one_mode).
   hh_vacation_mode:
     name: Vacation mode
     icon: mdi:palm-tree
@@ -166,6 +167,22 @@ script:
                 - { start: "21:30", end: "23:59", work_mode: SelfUse, min_soc_on_grid: "{{ floor }}" }
 
 automation:
+  # Optimiser and vacation mode: one at a time. Vacation mode off -> the optimiser comes back on.
+  - id: hh_one_mode
+    alias: Happy Hour - one mode at a time
+    mode: queued
+    triggers:
+      - { trigger: state, entity_id: input_boolean.hh_vacation_mode, from: "off", to: "on", id: vacation_on }
+      - { trigger: state, entity_id: input_boolean.hh_vacation_mode, from: "on", to: "off", id: vacation_off }
+      - { trigger: state, entity_id: input_boolean.hh_enabled, from: "off", to: "on", id: optimiser_on }
+    actions:
+      - choose:
+          - conditions: { condition: trigger, id: vacation_on }
+            sequence: [{ action: input_boolean.turn_off, target: { entity_id: input_boolean.hh_enabled } }]
+          - conditions: { condition: trigger, id: vacation_off }
+            sequence: [{ action: input_boolean.turn_on, target: { entity_id: input_boolean.hh_enabled } }]
+        default: [{ action: input_boolean.turn_off, target: { entity_id: input_boolean.hh_vacation_mode } }]
+
   # 17:20 - set tonight's cut-off (write 1 of max 2 per day). Switching vacation mode
   # between 17:20 and 21:25 re-arms straight away (one more write).
   - id: hh_arm
@@ -175,7 +192,7 @@ automation:
       # The delay lets sensor.hh_cut_off_soc update first
       - { trigger: state, entity_id: input_boolean.hh_vacation_mode, from: ["on", "off"], to: ["on", "off"], for: "00:00:05" }
     conditions:
-      - { condition: state, entity_id: input_boolean.hh_enabled, state: "on" }
+      - { condition: state, entity_id: [input_boolean.hh_enabled, input_boolean.hh_vacation_mode], match: any, state: "on" }
       - { condition: time, after: "17:19:59", before: "21:25:00" }
     variables:
       # Vacation mode switched off after the cap: the rest sells at 10c, so stop at the full reserve
@@ -208,7 +225,7 @@ automation:
   - id: hh_pre_window_refresh
     alias: Happy Hour - refresh before window
     triggers: [{ trigger: time, at: "17:29:00" }]
-    conditions: [{ condition: state, entity_id: input_boolean.hh_enabled, state: "on" }]
+    conditions: [{ condition: state, entity_id: [input_boolean.hh_enabled, input_boolean.hh_vacation_mode], match: any, state: "on" }]
     actions:
       - action: button.press
         target: { entity_id: button.fox_ess_inverter_refresh_all_data }
@@ -223,7 +240,7 @@ automation:
         value_template: >
           {{ states('sensor.hh_export_window') | float(0) >= states('input_number.hh_cap_kwh') | float(15) }}
     conditions:
-      - { condition: state, entity_id: input_boolean.hh_enabled, state: "on" }
+      - { condition: state, entity_id: [input_boolean.hh_enabled, input_boolean.hh_vacation_mode], match: any, state: "on" }
       - { condition: time, after: "17:30:00", before: "21:30:00" }
     variables:
       vacation: "{{ is_state('input_boolean.hh_vacation_mode', 'on') }}"
