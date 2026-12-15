@@ -225,7 +225,16 @@ views:
               | {{ label }} | {{ bill | round(2) ~ u if bill else '-' }} | {{ ha | round(2) ~ u }} | {{ ('%+.1f%%' | format((ha - bill) / bill * 100)) if bill else '-' }} |
               {% endfor %}
               {% if v.partial %}_HA's figures are partial: snapshots run {{ v.from }} to {{ v.to }}. Run *Backfill from history* for older days._
-              {% endif %}_kWh match but the credit doesn't? The rates changed during the period: run *Re-price Happy Hour* below._
+              {% endif %}
+              {%- set bh = states('input_number.flow_last_bill_hh_high_kwh') | float(0) %}
+              {%- set bl = states('input_number.flow_last_bill_hh_low_kwh') | float(0) %}
+              {%- set bc = states('input_number.flow_last_bill_earnings') | float(0) %}
+              {%- set dh = (v.r[2] - bh) * states('input_number.flow_rate_hh_high') | float(0) %}
+              {%- set dl = (v.r[3] - bl) * states('input_number.flow_rate_hh_low') | float(0) %}
+              {#- kWh match: their gaps are worth < 10% of the credit. Rates: > 2% of the credit not explained by kWh -#}
+              {%- if bh > 0 and bc > 0 and not v.partial and dh | abs + dl | abs < 0.1 * bc and (v.r[4] - bc - dh - dl) | abs > 0.02 * bc %}
+              _kWh match but the credit doesn't: the rates changed during the period. Run *Re-price Happy Hour* below._
+              {%- endif %}
               {%- endif %}
           - type: heading
             heading: Settings
@@ -275,26 +284,36 @@ views:
         cards:
           - type: heading
             heading: Tonight
+          - type: tile
+            entity: input_boolean.hh_vacation_mode
+            name: Vacation mode
+            color: teal
+            tap_action: { action: toggle }
+            features:
+              - type: toggle
           - type: markdown
             content: |
               {% set soc = states('sensor.fox_ess_inverter_battery_soc') | float(0) %}
               {% set res = states('sensor.hh_reserve_soc') | float(0) %}
+              {% set plan = states('sensor.hh_cut_off_soc') | float(0) %}
               {% set cut = states('input_number.hh_cutoff_soc') | float(0) %}
               {% set cap = states('input_number.hh_cap_kwh') | float(15) %}
               {% set exp = states('sensor.hh_export_window') | float(0) %}
               {% set fc = 'sensor.energy_production_tomorrow' %}
               {% set t = now().strftime('%H:%M') %}
               {% if is_state('input_boolean.hh_enabled', 'off') %}**Optimiser off** - the inverter runs whatever schedule is set.
-              {% elif t < '17:20' %}Arms at **17:20** with cut-off **{{ res | int }}%**.
+              {% elif t < '17:20' %}Arms at **17:20** with cut-off **{{ plan | int }}%**.
               {% elif t < '17:30' %}Armed: force discharge from 17:30 down to **{{ cut | int }}%**.
               {% elif t < '21:30' %}{% if exp < cap %}Discharging to **{{ cut | int }}%**, {{ (cap - exp) | round(1) }} kWh left at the high rate.{% else %}High-rate cap reached ({{ exp | round(1) }} kWh).{% endif %}
-              {% else %}Self-use overnight. 08:00 target **{{ states('input_number.hh_morning_target_soc') | int }}%**.{% endif %}
+              {% else %}Self-use overnight.{% if is_state('input_boolean.hh_vacation_mode', 'off') %} 08:00 target **{{ states('input_number.hh_morning_target_soc') | int }}%**.{% endif %}{% endif %}
+              {% if is_state('input_boolean.hh_vacation_mode', 'on') %}**Vacation mode**: sells down to {{ states('input_number.hh_vacation_soc') | int }}% every evening, whatever the forecast.{% endif %}
               {% if is_state('input_boolean.hh_dry_run', 'on') %}_(dry run: no inverter writes)_{% endif %}
 
               | | |
               |---|---|
               | Battery | {{ soc | int }}% |
               | Reserve now / armed cut-off | {{ res | int }}% / {{ cut | int }}% |
+              | Most it can export at that cut-off | ~{{ ([soc - plan, 0] | max / 100 * states('input_number.hh_battery_usable_kwh') | float(38)) | round(1) }} kWh + solar - house load |
               | Surplus above reserve | {{ states('sensor.hh_surplus_kwh') }} kWh |
               | Export since last 17:30 | {{ exp | round(2) }} / {{ cap }} kWh |
               | Overnight load (learned) | {{ states('input_number.hh_overnight_load_avg_kwh') }} kWh |
@@ -385,6 +404,8 @@ views:
               - type: section
                 label: Plan
               - input_number.hh_morning_target_soc
+              - input_number.hh_cap_target_soc
+              - input_number.hh_vacation_soc
               - input_number.hh_floor_soc
               - input_number.hh_reserve_margin_pct
               - input_number.hh_margin_bump_pct
@@ -419,6 +440,7 @@ views:
             hours_to_show: 48
             target:
               entity_id:
+                - input_boolean.hh_vacation_mode
                 - automation.happy_hour_arm_tonight
                 - automation.happy_hour_refresh_before_window
                 - automation.happy_hour_35c_cap_reached

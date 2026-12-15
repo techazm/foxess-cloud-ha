@@ -8,6 +8,7 @@
 # Goal: export as much as possible 17:30-21:30 while planning to still have
 # hh_morning_target_soc (default 40%) at 08:00. The inverter's hard floor
 # (hh_floor_soc) stays lower, so a heavier night uses battery instead of grid.
+# hh_cap_target_soc can plan lower than that for the high-rate kWh only.
 #
 # Entity IDs use the placeholder "fox_ess_inverter". Search/replace it with your
 # device's slug, e.g. "fox_ess_<serial in lower case>" for the default name.
@@ -32,6 +33,10 @@ input_boolean:
   hh_dry_run:
     name: Happy Hour dry run (notify only, no inverter writes)
     icon: mdi:test-tube
+  # Away from home: sell down to hh_vacation_soc every evening, whatever the forecast
+  hh_vacation_mode:
+    name: Vacation mode
+    icon: mdi:palm-tree
 
 input_number:
   hh_battery_usable_kwh:   { name: Battery usable kWh,          min: 10, max: 60,  step: 0.5, initial: 38,   unit_of_measurement: kWh }
@@ -45,6 +50,10 @@ input_number:
   hh_poor_solar_extra_kwh: { name: Extra reserve on poor solar, min: 0,  max: 20,  step: 0.5, initial: 5,    unit_of_measurement: kWh }
   hh_surplus_min_kwh:      { name: Min surplus to sell at 10c,  min: 0,  max: 20,  step: 0.5, initial: 3,    unit_of_measurement: kWh }
   hh_spike_extra_kwh:      { name: Extra reserve before overnight price spike, min: 0, max: 20, step: 0.5, initial: 3, unit_of_measurement: kWh }
+  hh_vacation_soc:         { name: Vacation mode cut-off SoC,   min: 10, max: 80,  step: 1,   initial: 35,   unit_of_measurement: "%" }
+  # Planned 08:00 SoC while selling the high-rate kWh. 0 = same as hh_morning_target_soc.
+  # No `initial`, so your setting survives restarts (first start: 0).
+  hh_cap_target_soc:       { name: Planned 08:00 SoC to reach the cap (0 = same as target), min: 0, max: 80, step: 1, unit_of_measurement: "%" }
   # Learned / state values (written by automations). No `initial`, so they survive restarts.
   hh_overnight_load_avg_kwh: { name: Overnight load avg (21:30-08:00), min: 0, max: 60, step: 0.01, unit_of_measurement: kWh, mode: box }
   hh_margin_bump_pct:      { name: Learned extra margin,  min: 0, max: 50, step: 1, mode: box, unit_of_measurement: "%" }
@@ -88,6 +97,29 @@ template:
           {% set spike = states('input_number.hh_spike_extra_kwh') | float(3) if overnight else 0 %}
           {% set kwh = night * (1 + margin) + extra + spike %}
           {{ [[target, floor] | max + kwh / usable * 100, 95] | min | round(0) }}
+
+      # Tonight's cut-off: the reserve, or lower for the high-rate kWh if hh_cap_target_soc
+      # is set. Never lower before a poor solar day (the battery won't refill) or an
+      # overnight price spike. Vacation mode: always hh_vacation_soc.
+      - name: HH cut-off SoC
+        unique_id: hh_cutoff_plan_soc
+        unit_of_measurement: "%"
+        state: >
+          {% set res    = states('sensor.hh_reserve_soc') | float(100) %}
+          {% set floor  = states('input_number.hh_floor_soc') | float(10) %}
+          {% set target = [states('input_number.hh_morning_target_soc') | float(40), floor] | max %}
+          {% set cap    = [states('input_number.hh_cap_target_soc') | float(0) or target, floor] | max %}
+          {% set fc     = 'sensor.energy_production_tomorrow' %}
+          {% set good   = has_value(fc) and states(fc) | float(0) >= states('input_number.hh_poor_solar_kwh') | float(30) %}
+          {% set s = states('sensor.flow_price_spike_start') | as_datetime(none) %}
+          {% set e = states('sensor.flow_price_spike_end') | as_datetime(none) %}
+          {% set overnight = s is not none and e is not none
+                             and e > today_at('21:30') and s < today_at('08:00') + timedelta(days=1) %}
+          {% if is_state('input_boolean.hh_vacation_mode', 'on') %}
+            {{ [states('input_number.hh_vacation_soc') | float(35), floor] | max | round(0) }}
+          {% else %}
+            {{ [res - ([target - cap, 0] | max if good and not overnight else 0), floor] | max | round(0) }}
+          {% endif %}
 
       - name: HH surplus kWh
         unique_id: hh_surplus_kwh
@@ -134,19 +166,31 @@ script:
                 - { start: "21:30", end: "23:59", work_mode: SelfUse, min_soc_on_grid: "{{ floor }}" }
 
 automation:
-  # 17:20 - set tonight's cut-off from reserve (write 1 of max 2 per day)
+  # 17:20 - set tonight's cut-off (write 1 of max 2 per day). Switching vacation mode
+  # between 17:20 and 21:25 re-arms straight away (one more write).
   - id: hh_arm
     alias: Happy Hour - arm tonight
-    triggers: [{ trigger: time, at: "17:20:00" }]
-    conditions: [{ condition: state, entity_id: input_boolean.hh_enabled, state: "on" }]
+    triggers:
+      - { trigger: time, at: "17:20:00" }
+      # The delay lets sensor.hh_cut_off_soc update first
+      - { trigger: state, entity_id: input_boolean.hh_vacation_mode, from: ["on", "off"], to: ["on", "off"], for: "00:00:05" }
+    conditions:
+      - { condition: state, entity_id: input_boolean.hh_enabled, state: "on" }
+      - { condition: time, after: "17:19:59", before: "21:25:00" }
+    variables:
+      # Vacation mode switched off after the cap: the rest sells at 10c, so stop at the full reserve
+      cutoff: >
+        {% set capped = now() >= today_at('17:30') and is_state('input_boolean.hh_vacation_mode', 'off')
+                        and states('sensor.hh_export_window') | float(0) >= states('input_number.hh_cap_kwh') | float(15) %}
+        {{ states('sensor.hh_reserve_soc' if capped else 'sensor.hh_cut_off_soc') | int(95) }}
     actions:
       - action: input_number.set_value
         target: { entity_id: input_number.hh_cutoff_soc }
-        data: { value: "{{ states('sensor.hh_reserve_soc') | int }}" }
+        data: { value: "{{ cutoff }}" }
       - action: script.foxess_apply_schedule
         data:
           fd_enabled: true
-          fd_soc: "{{ states('sensor.hh_reserve_soc') | int }}"
+          fd_soc: "{{ cutoff }}"
           fd_power: "{{ states('input_number.hh_fd_power_w') | int }}"
           # Price spike overlapping 17:30-21:30: never import while discharging
           block_import: >
@@ -155,9 +199,9 @@ automation:
             {{ s is not none and e is not none and s < today_at('21:30') and e > today_at('17:30') }}
       - action: notify.notify
         data:
-          title: Happy Hour armed
+          title: "Happy Hour armed{{ ' (vacation mode)' if is_state('input_boolean.hh_vacation_mode', 'on') else '' }}"
           message: >
-            Cut-off {{ states('sensor.hh_reserve_soc') }}%, SoC now {{ states('sensor.fox_ess_inverter_battery_soc') }}%,
+            Cut-off {{ cutoff }}%, SoC now {{ states('sensor.fox_ess_inverter_battery_soc') }}%,
             solar tomorrow {{ states('sensor.energy_production_tomorrow') if has_value('sensor.energy_production_tomorrow') else 'no forecast' }} kWh.
 
   # 17:29 - pull fresh daily totals so pre-17:30 solar export isn't counted in the window
@@ -169,7 +213,8 @@ automation:
       - action: button.press
         target: { entity_id: button.fox_ess_inverter_refresh_all_data }
 
-  # High-rate cap reached - keep selling at 10c only with real surplus (write 2)
+  # High-rate cap reached - keep selling at 10c only with real surplus (write 2).
+  # Vacation mode: no write, keeps selling down to its cut-off.
   # Daily feed-in updates every ~15 min, so this can overshoot the cap by ~1 kWh (sold at 10c).
   - id: hh_cap_reached
     alias: Happy Hour - 35c cap reached
@@ -180,13 +225,15 @@ automation:
     conditions:
       - { condition: state, entity_id: input_boolean.hh_enabled, state: "on" }
       - { condition: time, after: "17:30:00", before: "21:30:00" }
+    variables:
+      vacation: "{{ is_state('input_boolean.hh_vacation_mode', 'on') }}"
     actions:
       - if:
           - condition: template
             value_template: >
               {% set fc = 'sensor.energy_production_tomorrow' %}
-              {{ states('sensor.hh_surplus_kwh') | float(0) < states('input_number.hh_surplus_min_kwh') | float(3)
-                 or (has_value(fc) and states(fc) | float(0) < states('input_number.hh_poor_solar_kwh') | float(30)) }}
+              {{ not vacation and (states('sensor.hh_surplus_kwh') | float(0) < states('input_number.hh_surplus_min_kwh') | float(3)
+                 or (has_value(fc) and states(fc) | float(0) < states('input_number.hh_poor_solar_kwh') | float(30))) }}
         then:
           - action: script.foxess_apply_schedule
             data: { fd_enabled: false, fd_soc: 100, fd_power: 0 }
@@ -194,9 +241,23 @@ automation:
             data:
               message: "High-rate cap hit ({{ states('sensor.hh_export_window') }} kWh). Stopped export, holding {{ states('sensor.fox_ess_inverter_battery_soc') }}%."
         else:
+          # Tonight's cut-off may be below the reserve (hh_cap_target_soc): 10c isn't worth that
+          - if: "{{ not vacation and states('input_number.hh_cutoff_soc') | float(0) < states('sensor.hh_reserve_soc') | float(100) }}"
+            then:
+              - action: script.foxess_apply_schedule
+                data:
+                  fd_enabled: true
+                  fd_soc: "{{ states('sensor.hh_reserve_soc') | int(95) }}"
+                  fd_power: "{{ states('input_number.hh_fd_power_w') | int }}"
+                  block_import: >
+                    {% set s = states('sensor.flow_price_spike_start') | as_datetime(none) %}
+                    {% set e = states('sensor.flow_price_spike_end') | as_datetime(none) %}
+                    {{ s is not none and e is not none and s < today_at('21:30') and e > today_at('17:30') }}
           - action: notify.notify
             data:
-              message: "High-rate cap hit. Surplus {{ states('sensor.hh_surplus_kwh') }} kWh - selling down to {{ states('sensor.hh_reserve_soc') }}% at 10c."
+              message: >
+                {% if vacation %}High-rate cap hit. Vacation mode: selling down to {{ states('input_number.hh_cutoff_soc') | int }}% at 10c.
+                {% else %}High-rate cap hit. Surplus {{ states('sensor.hh_surplus_kwh') }} kWh - selling down to {{ states('sensor.hh_reserve_soc') }}% at 10c.{% endif %}
 
   # 21:30 - snapshot meters for overnight learning
   - id: hh_snapshot_night
@@ -213,7 +274,8 @@ automation:
         target: { entity_id: input_number.hh_soc_at_2130 }
         data: { value: "{{ states('sensor.fox_ess_inverter_battery_soc') | float(0) }}" }
 
-  # 08:00 - learn overnight load (EMA, alpha 0.25), check the 08:00 target, flag imports
+  # 08:00 - learn overnight load (EMA, alpha 0.25), check the planned SoC, flag imports.
+  # Vacation mode: no learning, so the average still fits a normal night when you're back.
   - id: hh_learn_morning
     alias: Happy Hour - learn overnight load
     triggers: [{ trigger: time, at: "08:00:00" }]
@@ -221,13 +283,21 @@ automation:
       load_kwh: "{{ (states('sensor.hh_load_total') | float(0) - states('input_number.hh_load_at_2130') | float(0)) | round(2) }}"
       import_kwh: "{{ (states('sensor.hh_import_total') | float(0) - states('input_number.hh_import_at_2130') | float(0)) | round(2) }}"
       soc: "{{ states('sensor.fox_ess_inverter_battery_soc') | float(0) }}"
-      target: "{{ states('input_number.hh_morning_target_soc') | float(40) }}"
+      # The lowest SoC planned for 08:00 (hh_cap_target_soc if set)
+      target: >
+        {% set t = states('input_number.hh_morning_target_soc') | float(40) %}
+        {% set c = states('input_number.hh_cap_target_soc') | float(0) or t %}
+        {{ [[t, c] | min, states('input_number.hh_floor_soc') | float(10)] | max }}
+      # On now, or switched since 21:30: last night wasn't a normal night
+      vacation: >
+        {{ is_state('input_boolean.hh_vacation_mode', 'on')
+           or states.input_boolean.hh_vacation_mode.last_changed > today_at('21:30') - timedelta(days=1) }}
       # Only blame the reserve if the night actually started at (or above) the planned cut-off
       started_ok: >
         {{ states('input_number.hh_cutoff_soc') | float(0) > 0
            and states('input_number.hh_soc_at_2130') | float(0) >= states('input_number.hh_cutoff_soc') | float(0) - 2 }}
     actions:
-      - if: "{{ 0 < load_kwh < 40 }}"
+      - if: "{{ 0 < load_kwh < 40 and not vacation }}"
         then:
           - action: input_number.set_value
             target: { entity_id: input_number.hh_overnight_load_avg_kwh }
@@ -235,16 +305,23 @@ automation:
               value: >
                 {% set avg = states('input_number.hh_overnight_load_avg_kwh') | float(0) %}
                 {{ (0.75 * avg + 0.25 * load_kwh) | round(2) if avg > 0 else load_kwh }}
-      - if: "{{ has_value('sensor.fox_ess_inverter_battery_soc') and soc < target and started_ok and is_state('input_boolean.hh_enabled', 'on') }}"
+      # Learned margin: +5 after a miss, -5 after a morning at or above plan, kept within 0-15.
+      # The load average already follows heavy nights; this is only a nudge on top.
+      - if: "{{ has_value('sensor.fox_ess_inverter_battery_soc') and is_state('input_boolean.hh_enabled', 'on') and not vacation }}"
         then:
+          - variables:
+              missed: "{{ soc < target and started_ok }}"
+              step: "{{ 5 if missed else (-5 if soc >= target else 0) }}"
           - action: input_number.set_value
             target: { entity_id: input_number.hh_margin_bump_pct }
             data:
-              value: "{{ [states('input_number.hh_margin_bump_pct') | float(0) + 5, 50] | min }}"
-          - action: notify.notify
-            data:
-              title: Below 08:00 target
-              message: "SoC {{ soc | int }}% at 08:00 (target {{ target | int }}%). Learned extra margin now {{ states('input_number.hh_margin_bump_pct') | int }}%."
+              value: "{{ [[states('input_number.hh_margin_bump_pct') | float(0) + step, 0] | max, 15] | min }}"
+          - if: "{{ missed }}"
+            then:
+              - action: notify.notify
+                data:
+                  title: Below 08:00 target
+                  message: "SoC {{ soc | int }}% at 08:00 (planned {{ target | int }}%). Learned extra margin now {{ states('input_number.hh_margin_bump_pct') | int }}%."
       - if: "{{ import_kwh > states('input_number.hh_import_alert_kwh') | float(0.5) }}"
         then:
           - action: notify.notify
