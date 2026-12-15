@@ -2,9 +2,11 @@
 
 Maximises Flow Power Happy Hour earnings on a FoxESS KH10 + CQ6 (~38 kWh usable) without buying power back overnight, while planning to still have 40% in the battery at 08:00. Uses the `foxess_cloud` integration (>= 1.1.1) in this repo.
 
-**Two SoC levels**
+**SoC levels**
 - `hh_morning_target_soc` (40%): the *plan*. Tonight's cut-off is sized so the battery should still be at this level at 08:00.
 - `hh_floor_soc` (10%): the *hard* inverter floor. Kept lower on purpose, so a heavier-than-expected night drains a bit below 40% instead of importing at 42c (or at spike prices).
+
+- `hh_cap_target_soc` (0 = off): an optional lower 08:00 plan used only to sell the high-rate kWh. See *Reaching the 15 kWh cap*.
 
 Zero grid import can't be guaranteed by any schedule: big loads starting (aircon compressor, kettle) pull a few Wh before the inverter reacts, and anything above ~10 kW comes from the grid. Expect 0.2-0.4 kWh/day from that.
 
@@ -22,16 +24,28 @@ Feed-in is shown ex GST on the bill and isn't grossed up; usage and supply inclu
 ## How it works
 1. **17:20** - computes a reserve SoC and writes tonight's schedule once via `foxess_cloud.set_schedule`:
    `reserve = 08:00 target + (overnight load avg x (1 + margin) [+ extra if tomorrow's forecast < threshold] [+ extra if a price spike is forecast overnight]) / usable kWh` (capped at 95%)
-   Force discharge 17:30-21:29 at `hh_fd_power_w` (default 10 kW) with cut-off = reserve. The inverter's own cut-off enforces it. In Force Discharge the inverter outputs only the set power, and any house load above it comes from the grid, so keep this high.
+   Force discharge 17:30-21:29 at `hh_fd_power_w` (default 10 kW) with cut-off = `sensor.hh_cut_off_soc`: the reserve, less the gap between the 08:00 target and `hh_cap_target_soc` if that is set. The inverter's own cut-off enforces it. In Force Discharge the inverter outputs only the set power, and any house load above it comes from the grid, so keep this high.
    If a price spike overlaps 17:30-21:30, the evening block also gets `import_limit: 0`, so house load is never topped up from the grid while discharging.
 2. **17:29** - presses *Refresh All Data* so the 17:30 export counter starts from fresh daily totals.
-3. **15 kWh exported** (`utility_meter` reset at 17:30) - keeps selling at 10c only if surplus above reserve >= `hh_surplus_min_kwh` **and** tomorrow's solar is good. Otherwise it rewrites 17:30-21:29 as Self-use (second and final write).
+3. **15 kWh exported** (`utility_meter` reset at 17:30) - keeps selling at 10c only if surplus above reserve >= `hh_surplus_min_kwh` **and** tomorrow's solar is good. The 10c kWh stop at the full reserve, so if tonight's cut-off was lower the schedule is rewritten with the reserve. With no surplus it rewrites 17:30-21:29 as Self-use. Either way that is the second and final write.
 4. **21:30 / 08:00** - learns overnight load 21:30-08:00 (EMA, alpha 0.25) and notifies if overnight import exceeds `hh_import_alert_kwh`. Uses never-resetting utility meters so the midnight reset of the daily sensors doesn't break the maths.
-5. **08:00** - if SoC is below the 08:00 target and the night started at the planned cut-off, adds 5 to `hh_margin_bump_pct` (learned extra margin, max 50) and notifies. Nights that started low (export stopped early, battery never filled) don't count.
+5. **08:00** - if SoC is below the lowest planned 08:00 level and the night started at the planned cut-off, adds 5 to `hh_margin_bump_pct` (learned extra margin) and notifies. Nights that started low don't count. A morning at or above plan takes 5 off again. Kept within 0-15, because the load average already follows heavy nights.
 
-Cloud API budget: 2 schedule writes/day (4 calls each) + 1 forced refresh. Well within 1440/day.
+Cloud API budget: 2 schedule writes/day (4 calls each), one more each time vacation mode is switched during the window, + 1 forced refresh. Well within 1440/day.
 
 **Granularity:** daily feed-in comes from the cloud report (~15 min), so the cap can overshoot by about 1 kWh. That energy sells at 10c and the reserve cut-off still holds, so the cost is small.
+
+## Reaching the 15 kWh cap
+Export stops at the cut-off, so the cut-off decides how much can be sold: about 0.38 kWh per 1% on a 38 kWh battery, plus evening solar, less house load while discharging. From a full battery, 15 kWh needs a cut-off of roughly 65-68% on a mild, sunny evening, and lower if the aircon is running.
+
+With a 40% target the reserve only gets that low when the overnight average is under about 8 kWh. To sell the full 15 kWh more often, set `hh_cap_target_soc` (e.g. 30): the high-rate kWh may then plan down to that level at 08:00, while 10c sales still stop at the 40% reserve. It is ignored before a poor solar day, without a forecast, and before an overnight price spike. The trade-off is a lower battery in the morning, and some grid import if a very heavy night empties it to `hh_floor_soc`.
+
+## Vacation mode
+Turn on *Vacation mode* (Happy Hour tab, `input_boolean.hh_vacation_mode`) when the house is empty. Every evening from 17:30 the battery is sold down to `hh_vacation_soc` (35%), until it gets there or 21:30 comes, whatever tomorrow's solar forecast or overnight prices look like. It keeps selling at 10c after the 15 kWh cap. It stays on until you turn it off, including across restarts.
+
+- Needs the optimiser on (`hh_enabled`). Switching between 17:20 and 21:25 takes effect within seconds.
+- 35% is the level where selling stops, not the 08:00 level: the house runs on the battery overnight, down to `hh_floor_soc` if needed. After a cloudy day it starts lower, so a run of them can mean some grid import.
+- Overnight load and margin learning pause, so the plan still fits a normal night when you're back.
 
 ## Setup
 1. Update the `foxess_cloud` integration to 1.1.1 and restart HA.
@@ -65,9 +79,11 @@ The logbook uses automation entity IDs derived from the aliases (e.g. `automatio
 | Setting | Default | When to change |
 |---|---|---|
 | `hh_morning_target_soc` | 40% | SoC you want left at 08:00 (backup + morning load) |
+| `hh_cap_target_soc` | 0 (same as target) | Lower planned 08:00 SoC for the high-rate kWh only, to reach the 15 kWh cap more often |
+| `hh_vacation_soc` | 35% | Where vacation mode stops selling |
 | `hh_floor_soc` | 10% | Hard inverter floor; keep below the target so the battery, not the grid, covers a heavy night |
 | `hh_reserve_margin_pct` | 15% | Base margin on the learned overnight load |
-| `hh_margin_bump_pct` | 0% | Learned: +5 each time 08:00 SoC misses the target. Set back to 0 after a heatwave |
+| `hh_margin_bump_pct` | 0% | Learned: +5 when 08:00 SoC misses the plan, -5 when it meets it (0-15). No manual reset needed |
 | `hh_poor_solar_kwh` / `_extra_kwh` | 30 / 5 | Hold more back before cloudy days |
 | `hh_surplus_min_kwh` | 3 | Minimum spare kWh worth selling at 10c |
 | `hh_fd_power_w` | 10000 | Max 10500 on a KH10. Higher = less chance of house load being topped up from the grid while discharging. The inverter's export limit still applies |
@@ -148,7 +164,7 @@ Default rates are filled in by `flow_reports_seed` only while a rate is 0, so a 
 
 **Rate change (re-price).** Nights are priced at the rates in force when they close at 21:30, so changing a rate only affects nights from then on. If a change applied earlier (Happy Hour Plus started 6 Nov 2026 but the helper still said 35c), set the new rates, then run *Re-price Happy Hour since a date* (Bill tab, `script.flow_hh_reprice`) with the first day at the new rates and the rates the nights were counted at (`from_date: 2026-11-06`, `high_was: 0.35`, `low_was: 0.10`). It adds `rate change x Happy Hour kWh since that day` to the lifetime $ total and to every snapshot after that day, so days, months and bills agree. Run it once per change. Nights before the oldest snapshot and the `flow_bill_pre_*` helpers aren't changed.
 
-**Last bill check (Bill tab).** On bill day the closing period's dates are copied to `flow_last_bill_start` / `_end`. When the bill arrives, type its import (E1) kWh, Happy Hour kWh at each rate (the two Happy Hour FiT lines) and total feed-in credit into the `flow_last_bill_*` helpers: a table shows HA's figures for the same dates and the difference. A few % is the inverter CT vs the revenue meter and the ~15 min report granularity. kWh close but credit off means a rate change wasn't re-priced. Dates before the first snapshot show as partial.
+**Last bill check (Bill tab).** On bill day the closing period's dates are copied to `flow_last_bill_start` / `_end`. When the bill arrives, type its import (E1) kWh, Happy Hour kWh at each rate (the two Happy Hour FiT lines) and total feed-in credit into the `flow_last_bill_*` helpers: a table shows HA's figures for the same dates and the difference. A few % is the inverter CT vs the revenue meter and the ~15 min report granularity. A "rates changed" note appears only when the kWh match (their gaps are worth under 10% of the credit) but more than 2% of the credit isn't explained by them: a rate change wasn't re-priced. It stays hidden when the credit is off only because the kWh are. Dates before the first snapshot show as partial.
 
 **Bill date not known yet (new customer).** Flow bills monthly, but the dates come with the first bill.
 1. Set `flow_bill_start` to your switch date. That also sets `flow_bill_day`, so the period auto-advances monthly on that day.
@@ -176,6 +192,7 @@ Around April, switch back to a plan with a free midday window and turn off `hh_e
 | `Solar tomorrow` far below what you produce | Forecast.Solar location (lat/long, from HA's home location), modules power (W), inverter size or damping. Set `hh_poor_solar_kwh` to 0 until fixed |
 
 ## Changelog
+- 2026-12-15 - v1.10: *Vacation mode* switch: sells down to 35% every evening whatever the forecast. Export stopping short of 15 kWh. The learned margin only ever went up (max 50), which kept raising the cut-off after a run of hot nights; it now also steps down and is kept within 0-15. New `hh_cap_target_soc` (off by default) allows a lower 08:00 plan for the high-rate kWh only, and `sensor.hh_cut_off_soc` shows the resulting cut-off. Last bill check: the "rates changed" note shows only when kWh match but the credit doesn't.
 - 2026-11-16 - v1.9: checked against the first Flow bill (10 Oct - 9 Nov 2026). Defaults moved to Happy Hour Plus (40c high rate from 6 Nov 2026) and the bill's import rate (42.256c). *Re-price Happy Hour since a date* corrects nights closed at an old rate. Bill tab: Happy Hour kWh at each rate, PEA on its own, net before PEA, rates in the footnote, and a *Last bill check* table (bill vs HA for the same dates; dates filled in on bill day). "35c cap" labels say "high-rate cap" (automation IDs unchanged).
 - 2026-10-28 - v1.8: Flow-app-style dashboard tabs: Live, Days (pick a day), Months (pick a month), Bill, each with the app's tiles (exported 5:30-9:30pm, export earnings, exported in total, usage, price adjustment, total adjustment) and daily/monthly bar charts. `flow_bill.yaml` becomes `flow_reports.yaml`; snapshots now include export; adjustment and estimated bill use Flow's sign convention (negative = credit). *Backfill from history* rebuilds past days from HA's long-term statistics. Bill tab forecast to the end of the period.
 - 2026-10-28 - v1.7: optional `flow_bill.yaml` and a *Since last bill* dashboard section: import kWh, Happy Hour kWh and $ at each rate (closed nightly at 21:30), supply, net, and a PEA estimate labelled as 30-day rolling. Lifetime counters plus a daily snapshot log, so the bill start can be set or moved at any time (no need to know the bill date in advance); the bill day is learned from manual edits. Rates are helpers.
